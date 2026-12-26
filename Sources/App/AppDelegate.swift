@@ -327,22 +327,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             let updater = Updater()
             self.updater = updater
-            // An update is offered in the notch, and installed there — see
-            // `UpdateCard`. Checked for as it launches; never under test, where
-            // it would reach for the real feed.
-            updater.$prompt
-                .receive(on: RunLoop.main)
-                .sink { [weak fleet] in fleet?.apply(updatePrompt: $0) }
-                .store(in: &cancellables)
-            fleet.onUpdateChoice = { [weak updater] in updater?.respond($0) }
-            // Put off: a red dot on the settings button until it is taken.
-            Publishers.CombineLatest(updater.$pending, updater.$prompt)
-                .map { pending, prompt in pending != nil && prompt == nil }
-                .removeDuplicates()
-                .receive(on: RunLoop.main)
-                .sink { [weak fleet] in fleet?.apply(updatePending: $0) }
-                .store(in: &cancellables)
-            if !isRunningTests { updater.start() }
 
             let relay = OllamaActivityRelay()
             self.ollamaRelay = relay

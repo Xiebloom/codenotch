@@ -7,7 +7,13 @@ import Foundation
 /// tightly as it can be: loopback only, so nothing reached over a network is
 /// ever trusted by this session. A blanket `NSAllowsArbitraryLoads` would have
 /// been one line and would have weakened every other request the app makes.
-final class LocalhostTrust: NSObject, URLSessionDelegate {
+final class LocalhostTrust: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
     func urlSession(_ session: URLSession,
                     didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition,

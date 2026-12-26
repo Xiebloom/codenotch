@@ -252,7 +252,7 @@ actor AntigravityProvider: UsageProvider {
 
         case .cli:
             if candidate.isRunning, let bridge = AntigravityBridge.discover(processTable: processTable) {
-                if let windows = try? await AntigravityBridge.quota(from: bridge, session: localSession), !windows.isEmpty {
+                if let windows = try? await readBridge(bridge), !windows.isEmpty {
                     everBridged = true
                     UserDefaults.standard.set(true, forKey: "AntigravityEverBridged")
                     return officialSnapshot(windows)
@@ -399,11 +399,11 @@ actor AntigravityProvider: UsageProvider {
         if let localQuotaOverride { return await localQuotaOverride() }
         if let bridge {
             do {
-                let windows = try await AntigravityBridge.quota(from: bridge, session: localSession)
+                guard let windows = try await readBridge(bridge) else { return nil }
                 if !windows.isEmpty { return windows }
             } catch {
                 Log.usage.debug("Antigravity cached bridge endpoint gone: \(String(describing: error), privacy: .public)")
-                self.bridge = nil
+                if self.bridge == bridge { self.bridge = nil }
             }
         }
         guard let fresh = await resolveEndpoint(processTable: processTable) else {
@@ -412,9 +412,20 @@ actor AntigravityProvider: UsageProvider {
         }
         self.bridge = fresh
         do {
-            return try await AntigravityBridge.quota(from: fresh, session: localSession)
+            return try await readBridge(fresh)
         } catch {
             Log.usage.debug("Antigravity localQuota fresh bridge error: \(String(describing: error), privacy: .public)")
+            return nil
+        }
+    }
+
+    private func readBridge(_ endpoint: AntigravityBridge.Endpoint) async throws -> [LimitWindow]? {
+        do {
+            return try await AntigravityBridge.quota(from: endpoint, session: localSession)
+        } catch is AntigravityBridge.OwnedEndpointInvalidated {
+            // The replacement binds new ports. Leave it to the next poll and
+            // preserve any newer endpoint another in-flight fetch discovered.
+            if endpoint.hasSameToken(as: bridge) { bridge = nil }
             return nil
         }
     }
@@ -424,15 +435,14 @@ actor AntigravityProvider: UsageProvider {
         if let running = AntigravityBridge.discover(processTable: processTable) { return running }
 
         guard let binary = AntigravityBridge.serverBinaryURL(),
-              AntigravityBridge.owned.endpointOrStart(binary: binary) != nil,
+              let started = AntigravityBridge.owned.endpointOrStart(binary: binary),
               let pid = AntigravityBridge.owned.pid
         else { return nil }
 
         for _ in 0..<40 {
             let ports = AntigravityBridge.listeningPorts(ofPID: Int(pid))
             if !ports.isEmpty {
-                AntigravityBridge.owned.resolvePorts(ports)
-                return AntigravityBridge.owned.current
+                return AntigravityBridge.owned.resolvePorts(ports, for: started)
             }
             try? await Task.sleep(for: .milliseconds(250))
         }

@@ -18,14 +18,16 @@ import os
 enum AntigravityBridge {
     /// Where the language server is listening, and the token it demands.
     struct Endpoint: Equatable {
-        /// Every port the server listens on. It opens two and only one serves
-        /// this RPC, and which is which is not advertised — so both are tried
-        /// rather than guessed at.
         let ports: [Int]
         /// Nil for the CLI, which serves this RPC to anything on loopback. The
         /// IDE's language server refuses without one, so it is still sent
         /// wherever there is one to send.
         let csrfToken: String?
+        var usesHTTP = false
+
+        func hasSameToken(as other: Endpoint?) -> Bool {
+            csrfToken != nil && csrfToken == other?.csrfToken
+        }
     }
 
     /// Antigravity is built on Codeium's stack, and the header still says so.
@@ -36,17 +38,19 @@ enum AntigravityBridge {
 
     private static let service =
         "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+    private static let ownedDataDirectory = "codenotch-bridge"
 
     // MARK: - Finding it
 
-    /// The token is passed to the language server on its command line, so the
-    /// process table is the source of truth. There is no file to read: the
-    /// server is started with `--https_server_port 0`, meaning the port is
-    /// chosen at runtime and never written down.
-    static func discover(processTable: String? = nil, listeningPorts: ((Int) -> [Int])? = nil)
-        -> Endpoint? {
+    static func discover(processTable: String? = nil, listeningPorts: ((Int) -> [Int])? = nil,
+                         reapOrphans: () -> Set<Int32> = { AntigravityBridge.reapOrphans() }) -> Endpoint? {
         let table = processTable ?? run("/bin/ps", ["-Ao", "pid,command"])
-        let lines = table.split(separator: "\n")
+        let retired = table.contains(ownedDataDirectory) ? reapOrphans() : []
+        // A process can still appear in this snapshot after being signalled.
+        let lines = table.split(separator: "\n").filter { line in
+            guard let pid = Int32(line.split(separator: " ", maxSplits: 1).first ?? "") else { return false }
+            return !retired.contains(pid)
+        }
 
         // The IDE's language server, which is the one that carries a token.
         if let line = lines.first(where: {
@@ -125,6 +129,30 @@ enum AntigravityBridge {
 
         let ports = listeningPorts?(pid) ?? self.listeningPorts(ofPID: pid)
         guard !ports.isEmpty else { return nil }
+        if let token, value(of: "--app_data_dir", in: String(line)) == ownedDataDirectory {
+            return bridgeEndpoint(pid: pid, ports: ports, token: token)
+        }
+        return Endpoint(ports: ports, csrfToken: token)
+    }
+
+    private struct HubRegistration: Decodable {
+        let pid: Int
+        let httpPort: Int
+        let httpsPort: Int
+        let csrfToken: String
+    }
+
+    static func bridgeEndpoint(pid: Int, ports: [Int], token: String,
+                               home: URL = AntigravityProfile.homeDirectory) -> Endpoint {
+        let directory = home.appendingPathComponent(".gemini/\(ownedDataDirectory)/daemon")
+        for port in ports {
+            let file = directory.appendingPathComponent("hub_\(port).json")
+            guard let data = try? Data(contentsOf: file),
+                  let hub = try? JSONDecoder().decode(HubRegistration.self, from: data),
+                  hub.pid == pid, hub.httpPort == port, hub.httpsPort == 0,
+                  !token.isEmpty, hub.csrfToken == token else { continue }
+            return Endpoint(ports: [port], csrfToken: token, usesHTTP: true)
+        }
         return Endpoint(ports: ports, csrfToken: token)
     }
 
@@ -135,8 +163,6 @@ enum AntigravityBridge {
         return String(parts[index + 1])
     }
 
-    /// Ports are found rather than assumed. The server opens two and only one
-    /// serves this RPC, so every candidate is tried in turn.
     static func listeningPorts(ofPID pid: Int) -> [Int] {
         // `-a` is load-bearing: without it lsof ORs the filters rather than
         // ANDing them, and returns every listening socket on the machine. The
@@ -156,31 +182,44 @@ enum AntigravityBridge {
 
     // MARK: - Asking it
 
-    static func quota(from endpoint: Endpoint, session: URLSession) async throws -> [LimitWindow] {
+    struct OwnedEndpointInvalidated: Error {}
+
+    static func quota(from endpoint: Endpoint, session: URLSession,
+                      owned: Owned = AntigravityBridge.owned, now: Date = Date()) async throws -> [LimitWindow] {
         var lastError: Error?
+        var signedOut = false
         for port in endpoint.ports {
             do {
-                let windows = try await quota(port: port, token: endpoint.csrfToken,
+                let windows = try await quota(port: port, endpoint: endpoint,
                                               session: session)
                 if !windows.isEmpty { return windows }
+            } catch UsageProviderError.needsAuth {
+                signedOut = true
             } catch {
                 lastError = error
             }
+        }
+        // A TLS or routing error on the other port must not hide the RPC's
+        // sign-in error. Any working port above still wins.
+        if signedOut {
+            if owned.restartAfterLoginFailure(from: endpoint, now: now) { throw OwnedEndpointInvalidated() }
+            throw UsageProviderError.needsAuth
         }
         if let lastError { throw lastError }
         return []
     }
 
-    private static func quota(port: Int, token: String?,
+    private static func quota(port: Int, endpoint: Endpoint,
                               session: URLSession) async throws -> [LimitWindow] {
+        let scheme = endpoint.usesHTTP ? "http" : "https"
         var request = URLRequest(
-            url: URL(string: "https://127.0.0.1:\(port)\(service)")!
+            url: URL(string: "\(scheme)://127.0.0.1:\(port)\(service)")!
         )
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         // Only where there is one. Sending an empty header instead of none is
         // not the same request, and the CLI has no token to send.
-        if let token { request.setValue(token, forHTTPHeaderField: csrfHeader) }
+        if let token = endpoint.csrfToken { request.setValue(token, forHTTPHeaderField: csrfHeader) }
         // `forceRefresh` is why this reads as live rather than as whatever was
         // last looked at. The language server keeps a `QuotaSummaryCache`, and
         // an empty request is served from it — so the figure only moved when
@@ -192,12 +231,24 @@ enum AntigravityBridge {
         request.timeoutInterval = 10
 
         let (data, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw UsageProviderError.badResponse(
-                status: (response as? HTTPURLResponse)?.statusCode ?? 0
-            )
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            if status == 500, reportsSignedOut(data) { throw UsageProviderError.needsAuth }
+            throw UsageProviderError.badResponse(status: status)
         }
         return windows(in: data)
+    }
+
+    private static func reportsSignedOut(_ data: Data) -> Bool {
+        let message: String
+        if let json = try? JSONSerialization.jsonObject(with: data) {
+            guard let text = (json as? [String: Any])?["message"] as? String else { return false }
+            message = text.lowercased()
+        } else {
+            message = String(decoding: data, as: UTF8.self).lowercased()
+        }
+        return message.contains("not logged into antigravity") ||
+            (message.contains("error getting token source") && message.contains("not logged in"))
     }
 
     /// Turns the quota summary into limit windows.
@@ -221,14 +272,18 @@ enum AntigravityBridge {
     /// spends roughly eight more authenticating. Spawning per poll would pay
     /// those eight seconds every five minutes to fetch one number.
     ///
-    /// Only ever started when `discover()` found nothing, so it never competes
-    /// with an IDE that is already running — and once it is up, `discover()`
-    /// finds it like any other, because it carries the same flags on the same
-    /// command line. Nothing downstream of here knows the difference.
+    /// A failed login may restart this child. Its per-launch token identifies
+    /// it even when an endpoint came from the process table.
     final class Owned: @unchecked Sendable {
         private let lock = NSLock()
+        private let start: (Process) -> Bool
         private var process: Process?
         private var endpoint: Endpoint?
+        private var nextLoginRestart = Date.distantPast
+
+        init(start: @escaping (Process) -> Bool = { !Runtime.isUnderTest && (try? $0.run()) != nil }) {
+            self.start = start
+        }
 
         /// The endpoint already running, if any.
         var current: Endpoint? {
@@ -244,21 +299,14 @@ enum AntigravityBridge {
         }
 
         /// Starts one if none is running, and returns where it landed. The
-        /// ports arrive empty and are filled by `resolvePorts(_:)` once the
+        /// ports arrive empty and are filled by `resolvePorts(_:for:)` once the
         /// server has bound them.
-        ///
-        /// `start` replaces `Process.run()` so a test can drive this without
-        /// launching anything; the default is the real thing.
-        func endpointOrStart(binary: URL,
-                             start: (Process) -> Bool = { (try? $0.run()) != nil }) -> Endpoint? {
-            if let current { return current }
+        func endpointOrStart(binary: URL) -> Endpoint? {
             lock.lock(); defer { lock.unlock() }
-            // Re-checked under the lock: two polls can overlap, and a second
-            // server would bind its own ports for nothing.
-            if let endpoint { return endpoint }
+            return endpoint ?? startLocked(binary: binary)
+        }
 
-            AntigravityBridge.reapOrphans()
-
+        private func startLocked(binary: URL) -> Endpoint? {
             let token = UUID().uuidString
             let process = Process()
             process.executableURL = binary
@@ -279,20 +327,39 @@ enum AntigravityBridge {
         }
 
         /// Fills in the ports once the server has bound them.
-        func resolvePorts(_ ports: [Int]) {
+        func resolvePorts(_ ports: [Int], for started: Endpoint) -> Endpoint? {
             lock.lock(); defer { lock.unlock() }
-            guard let token = endpoint?.csrfToken, !ports.isEmpty else { return }
-            endpoint = Endpoint(ports: ports, csrfToken: token)
+            guard let token = endpoint?.csrfToken, token == started.csrfToken, !ports.isEmpty else { return nil }
+            endpoint = AntigravityBridge.bridgeEndpoint(pid: Int(process?.processIdentifier ?? 0),
+                                                       ports: ports, token: token)
+            return endpoint
         }
 
         func stop() {
             lock.lock(); defer { lock.unlock() }
-            // `terminate()` raises if the task was never launched, or has already
-            // finished — both reachable: a server that crashed on start-up is
-            // gone, and the app can quit before the first poll ever ran one.
-            if process?.isRunning == true { process?.terminate() }
+            stopLocked()
+            nextLoginRestart = .distantPast
+        }
+
+        private func stopLocked() {
+            if let process, process.isRunning {
+                AntigravityBridge.terminateServer(pid: process.processIdentifier) { process.isRunning }
+            }
             process = nil
             endpoint = nil
+        }
+
+        fileprivate func restartAfterLoginFailure(from failed: Endpoint, now: Date) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            // The token is freshly generated for each child. A reply from an
+            // IDE, another instance, or a previous generation cannot stop this one.
+            guard failed.hasSameToken(as: endpoint),
+                  let binary = process?.executableURL, now >= nextLoginRestart else { return false }
+            nextLoginRestart = now.addingTimeInterval(30 * 60)
+            Log.usage.notice("antigravity: restarting the owned bridge after its quota RPC reported a signed-out session")
+            stopLocked()
+            _ = startLocked(binary: binary)
+            return true
         }
 
         func resetForTesting() {
@@ -308,10 +375,10 @@ enum AntigravityBridge {
     /// they hold ports nothing can read and ignore SIGTERM until continued
     /// (#546). Only a server whose parent is launchd is taken. One started by
     /// another Codenotch still running has that instance as its parent.
-    static func orphanPIDs(in processTable: String, appDataDir: String = "codenotch-bridge") -> [Int32] {
+    static func orphanPIDs(in processTable: String, appDataDir: String = ownedDataDirectory) -> [Int32] {
         processTable.split(separator: "\n").compactMap { line in
             let fields = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
-            guard fields.count == 3, let pid = Int32(fields[0]), fields[1] == "1",
+            guard fields.count == 3, let pid = Int32(fields[0]), pid > 1, fields[1] == "1",
                   fields[2].contains("language_server"),
                   value(of: "--app_data_dir", in: String(fields[2])) == appDataDir
             else { return nil }
@@ -319,15 +386,40 @@ enum AntigravityBridge {
         }
     }
 
-    static func reapOrphans() {
-        // A test run is a running Codenotch: it has no business signalling
-        // processes on the developer's machine.
-        guard !Runtime.isUnderTest else { return }
-        for pid in orphanPIDs(in: run("/bin/ps", ["-axo", "pid=,ppid=,command="])) {
-            Log.usage.notice("antigravity: ending a bridge server left by an earlier run (pid \(pid, privacy: .public))")
-            kill(pid, SIGCONT)
-            kill(pid, SIGTERM)
+    static func reapOrphans(processTable: String? = nil, end: (Int32) -> Void = endOrphan) -> Set<Int32> {
+        guard processTable != nil || !Runtime.isUnderTest else { return [] }
+        let table = processTable ?? run("/bin/ps", ["-axo", "pid=,ppid=,command="])
+        let pids = Set(orphanPIDs(in: table))
+        for pid in pids { end(pid) }
+        return pids
+    }
+
+    private static func endOrphan(_ pid: Int32) {
+        Log.usage.notice("antigravity: ending a bridge server left by an earlier run (pid \(pid, privacy: .public))")
+        terminateServer(pid: pid) {
+            let row = run("/bin/ps", ["-p", "\(pid)", "-o", "pid=,ppid=,ucomm=,command="])
+            let fields = row.split(whereSeparator: \.isWhitespace)
+            guard fields.count >= 3, fields[2] == "language_server" || fields[2].hasPrefix("language_server_")
+            else { return false }
+            return orphanPIDs(in: row).contains(pid)
         }
+    }
+
+    static func terminateServer(pid: Int32, signal: (Int32, Int32) -> Int32 = signalServer,
+                                pause: () -> Void = { Thread.sleep(forTimeInterval: 0.05) },
+                                stillOurs: () -> Bool) {
+        guard pid > 1, stillOurs(), signal(pid, SIGCONT) == 0, signal(pid, SIGTERM) == 0 else { return }
+        for _ in 0..<10 {
+            if signal(pid, 0) != 0 { return }
+            pause()
+        }
+        // Recheck ownership after waiting: a numeric PID can be reused.
+        if stillOurs() { _ = signal(pid, SIGKILL) }
+    }
+
+    private static func signalServer(_ pid: Int32, _ signal: Int32) -> Int32 {
+        guard !Runtime.isUnderTest else { return -1 }
+        return kill(pid, signal)
     }
 
     /// The same flags the IDE passes its own server, minus everything that wires
@@ -342,7 +434,7 @@ enum AntigravityBridge {
     /// answer needs no project or conversation state, and sharing the IDE's
     /// would put two writers on its SQLite files if the IDE is launched while
     /// this one is still up.
-    static func arguments(token: String, appDataDir: String = "codenotch-bridge") -> [String] {
+    static func arguments(token: String, appDataDir: String = ownedDataDirectory) -> [String] {
         [
             "--standalone",
             "--override_ide_name", "antigravity",

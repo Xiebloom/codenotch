@@ -596,6 +596,279 @@ final class AntigravityCountSnapshotTests: XCTestCase {
     }
 }
 
+final class AntigravityBridgeRecoveryTests: XCTestCase {
+    private let commands = """
+      101 /Applications/Antigravity.app/language_server --app_data_dir codenotch-bridge --csrf_token orphan
+      102 /Applications/Antigravity.app/language_server --app_data_dir antigravity --csrf_token ide
+      103 /Applications/Antigravity.app/language_server --app_data_dir codenotch-bridge --csrf_token other-instance
+    """
+
+    func testDiscoverySkipsTheOrphanBeforeReusingAnEndpoint() {
+        let tree = """
+          101 1   /Applications/Antigravity.app/language_server --app_data_dir codenotch-bridge
+          102 1   /Applications/Antigravity.app/language_server --app_data_dir antigravity
+          103 900 /Applications/Antigravity.app/language_server --app_data_dir codenotch-bridge
+        """
+        var ended: [Int32] = []
+        let reap = { AntigravityBridge.reapOrphans(processTable: tree, end: { ended.append($0) }) }
+        let endpoint = AntigravityBridge.discover(processTable: commands, listeningPorts: { pid in
+            XCTAssertEqual(ended, [101], "reaping must precede the port lookup")
+            return [pid]
+        }, reapOrphans: reap)
+        XCTAssertEqual(endpoint?.ports, [102])
+        XCTAssertEqual(ended, [101])
+
+        // Still listed while exiting: it must also yield to a fresh launch if it is alone.
+        let orphan = String(commands.split(separator: "\n")[0])
+        XCTAssertNil(AntigravityBridge.discover(processTable: orphan, listeningPorts: { [$0] }, reapOrphans: reap))
+        let otherInstance = String(commands.split(separator: "\n")[2])
+        XCTAssertEqual(AntigravityBridge.discover(processTable: otherInstance, listeningPorts: { [$0] },
+                                                  reapOrphans: reap)?.ports, [103])
+    }
+
+    func testSignedOutRPCIsNotHiddenByTheOtherListeningPort() async {
+        let session = BridgeRPCStub.session()
+        for port in [BridgeRPCStub.signedOut, BridgeRPCStub.tokenSourceSignedOut] {
+            let endpoint = AntigravityBridge.Endpoint(ports: [port, 42000], csrfToken: nil)
+            do {
+                _ = try await AntigravityBridge.quota(from: endpoint, session: session)
+                XCTFail("expected the language server's sign-in error")
+            } catch UsageProviderError.needsAuth {
+            } catch {
+                XCTFail("expected needsAuth, got \(error)")
+            }
+        }
+    }
+
+    private func registeredBridge(port: Int, pid: Int = 123, httpPort: Int? = nil,
+                                  httpsPort: Int = 0, token: String = "fixture") throws -> AntigravityBridge.Endpoint {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = home.appendingPathComponent(".gemini/codenotch-bridge/daemon")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let data = try JSONSerialization.data(withJSONObject: [
+            "pid": pid, "httpPort": httpPort ?? port, "httpsPort": httpsPort, "csrfToken": token
+        ])
+        try data.write(to: directory.appendingPathComponent("hub_\(port).json"))
+        return AntigravityBridge.bridgeEndpoint(pid: 123, ports: [42000, port], token: "fixture", home: home)
+    }
+
+    func testStaleOrDualProtocolRegistrationsDoNotEnableHTTP() throws {
+        let port = BridgeRPCStub.httpOnly
+        XCTAssertFalse(try registeredBridge(port: port, pid: 999).usesHTTP)
+        XCTAssertFalse(try registeredBridge(port: port, httpPort: 42000).usesHTTP)
+        XCTAssertFalse(try registeredBridge(port: port, token: "old").usesHTTP)
+        XCTAssertFalse(try registeredBridge(port: port, httpsPort: 42000).usesHTTP)
+    }
+
+    func testAServerWithoutHTTPSIsReadOverPlainHTTP() async throws {
+        BridgeRPCStub.resetRequests()
+        let endpoint = try registeredBridge(port: BridgeRPCStub.httpOnly)
+        XCTAssertEqual(endpoint.ports, [BridgeRPCStub.httpOnly])
+        let windows = try await AntigravityBridge.quota(from: endpoint, session: BridgeRPCStub.session())
+        XCTAssertEqual(windows.map(\.id), ["gemini-5h"])
+        XCTAssertEqual(BridgeRPCStub.requestedSchemes, ["http"])
+    }
+
+    func testTLSFailureWithoutRegistrationDoesNotEnableHTTP() async {
+        BridgeRPCStub.resetRequests()
+        let endpoint = AntigravityBridge.Endpoint(ports: [BridgeRPCStub.httpOnly], csrfToken: "fixture")
+        do {
+            _ = try await AntigravityBridge.quota(from: endpoint, session: BridgeRPCStub.session())
+            XCTFail("expected TLS failure")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .secureConnectionFailed)
+        }
+        XCTAssertEqual(BridgeRPCStub.requestedSchemes, ["https"])
+    }
+
+    func testAServerWithHTTPSIsNotAskedOverPlainHTTP() async throws {
+        BridgeRPCStub.resetRequests()
+        let endpoint = AntigravityBridge.Endpoint(ports: [BridgeRPCStub.httpsOnly], csrfToken: "fixture")
+        let windows = try await AntigravityBridge.quota(from: endpoint, session: BridgeRPCStub.session())
+        XCTAssertEqual(windows.map(\.id), ["gemini-5h"])
+        XCTAssertEqual(BridgeRPCStub.requestedSchemes, ["https"])
+    }
+
+    func testSignedOutIsStillReportedByAServerWithoutHTTPS() async throws {
+        let endpoint = try registeredBridge(port: BridgeRPCStub.httpOnlySignedOut)
+        do {
+            _ = try await AntigravityBridge.quota(from: endpoint, session: BridgeRPCStub.session())
+            XCTFail("expected the language server's sign-in error")
+        } catch UsageProviderError.needsAuth {
+        } catch {
+            XCTFail("expected needsAuth, got \(error)")
+        }
+    }
+
+    func testATimeoutIsNotRetriedOverPlainHTTP() async {
+        BridgeRPCStub.resetRequests()
+        let endpoint = AntigravityBridge.Endpoint(ports: [BridgeRPCStub.timesOut], csrfToken: "fixture")
+        do {
+            _ = try await AntigravityBridge.quota(from: endpoint, session: BridgeRPCStub.session())
+            XCTFail("expected a timeout")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        } catch {
+            XCTFail("expected a URLError, got \(error)")
+        }
+        XCTAssertEqual(BridgeRPCStub.requestedSchemes, ["https"])
+    }
+
+    func testEscalationRequiresASurvivingProcessWithTheSameOwner() {
+        for (survives, stillOwned) in [(false, true), (true, false), (true, true)] {
+            var signals: [Int32] = []
+            var checks = 0
+            AntigravityBridge.terminateServer(pid: 101, signal: { pid, signal in
+                XCTAssertEqual(pid, 101)
+                if signal == 0 { return survives ? 0 : -1 }
+                signals.append(signal)
+                return 0
+            }, pause: {}, stillOurs: {
+                checks += 1
+                return checks == 1 || stillOwned
+            })
+            XCTAssertEqual(signals, survives && stillOwned ? [SIGCONT, SIGTERM, SIGKILL] : [SIGCONT, SIGTERM])
+        }
+    }
+
+    func testOwnedLoginFailureRestartsOnceAcrossGenerationsAndCanRetryLater() async throws {
+        var starts = 0
+        let owner = AntigravityBridge.Owned(start: { _ in starts += 1; return true })
+        defer { owner.stop() }
+        let session = BridgeRPCStub.session()
+        let now = Date(timeIntervalSince1970: 1_000)
+        let binary = URL(fileURLWithPath: "/fixture/language_server")
+        let first = try XCTUnwrap(owner.endpointOrStart(binary: binary))
+        let failed = AntigravityBridge.Endpoint(ports: [BridgeRPCStub.signedOut], csrfToken: first.csrfToken)
+        do {
+            _ = try await AntigravityBridge.quota(from: failed, session: session, owned: owner, now: now)
+            XCTFail("expected a restart")
+        } catch is AntigravityBridge.OwnedEndpointInvalidated {}
+        XCTAssertEqual(starts, 2)
+        let replacement = try XCTUnwrap(owner.current)
+        XCTAssertNotEqual(first.csrfToken, replacement.csrfToken)
+        XCTAssertTrue(replacement.ports.isEmpty)
+        XCTAssertNil(owner.resolvePorts(failed.ports, for: first))
+        XCTAssertEqual(owner.current, replacement)
+        let stillSignedOut = AntigravityBridge.Endpoint(ports: failed.ports, csrfToken: replacement.csrfToken)
+        let later = now.addingTimeInterval(30 * 60)
+        for (endpoint, time) in [(stillSignedOut, later.addingTimeInterval(-1)), (failed, later)] {
+            do {
+                _ = try await AntigravityBridge.quota(from: endpoint, session: session, owned: owner, now: time)
+                XCTFail("expected a sign-in error")
+            } catch UsageProviderError.needsAuth {}
+            XCTAssertEqual(starts, 2, "neither a new poll nor a late reply from the old server may restart it")
+        }
+        do {
+            _ = try await AntigravityBridge.quota(from: stillSignedOut, session: session, owned: owner, now: later)
+            XCTFail("expected another attempt after the cooldown")
+        } catch is AntigravityBridge.OwnedEndpointInvalidated {}
+        XCTAssertEqual(starts, 3)
+    }
+
+    func testOnlyAnOwnedSignedOut500CanRestartTheServer() async throws {
+        var starts = 0
+        let owner = AntigravityBridge.Owned(start: { _ in starts += 1; return true })
+        defer { owner.stop() }
+        let launched = try XCTUnwrap(owner.endpointOrStart(binary: URL(fileURLWithPath: "/fixture/language_server")))
+        let session = BridgeRPCStub.session()
+        for (port, status) in [(BridgeRPCStub.unrelatedFailure, 500), (BridgeRPCStub.forbidden, 403),
+                               (BridgeRPCStub.unrelatedDetail, 500)] {
+            let endpoint = AntigravityBridge.Endpoint(ports: [port], csrfToken: launched.csrfToken)
+            do {
+                _ = try await AntigravityBridge.quota(from: endpoint, session: session, owned: owner)
+                XCTFail("expected HTTP \(status)")
+            } catch UsageProviderError.badResponse(let received) { XCTAssertEqual(received, status) }
+        }
+        for externalToken: String? in ["ide-fixture", nil] {
+            let external = AntigravityBridge.Endpoint(ports: [BridgeRPCStub.signedOut], csrfToken: externalToken)
+            do {
+                _ = try await AntigravityBridge.quota(from: external, session: session, owned: owner)
+                XCTFail("expected a sign-in error")
+            } catch UsageProviderError.needsAuth {}
+        }
+        let healthy = AntigravityBridge.Endpoint(ports: [BridgeRPCStub.signedOut, BridgeRPCStub.healthy],
+                                                  csrfToken: launched.csrfToken)
+        let windows = try await AntigravityBridge.quota(from: healthy, session: session, owned: owner)
+        XCTAssertEqual(windows.map(\.id), ["gemini-5h"])
+        XCTAssertEqual(starts, 1)
+        XCTAssertEqual(owner.current, launched)
+    }
+}
+
+private final class BridgeRPCStub: URLProtocol {
+    static let signedOut = 42001
+    static let unrelatedFailure = 42002
+    static let forbidden = 42003
+    static let healthy = 42004
+    static let tokenSourceSignedOut = 42005
+    static let unrelatedDetail = 42006
+    static let httpOnly = 42007
+    static let httpsOnly = 42008
+    static let httpOnlySignedOut = 42009
+    static let timesOut = 42010
+
+    private static let lock = NSLock()
+    private static var schemes: [String] = []
+
+    static var requestedSchemes: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return schemes
+    }
+
+    static func resetRequests() {
+        lock.lock(); defer { lock.unlock() }
+        schemes = []
+    }
+
+    static func session() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BridgeRPCStub.self]
+        return URLSession(configuration: configuration)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let scheme = request.url?.scheme ?? ""
+        Self.lock.lock()
+        Self.schemes.append(scheme)
+        Self.lock.unlock()
+
+        let signedOut = #"{"code":"internal","message":"internal: failed to get load code assist response: error getting token source: You are not logged into Antigravity"}"#
+        let healthyBody = #"{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":1}]}]}"#
+        let (status, body): (Int, String)
+        switch request.url?.port {
+        case Self.signedOut: (status, body) = (500, signedOut)
+        case Self.unrelatedFailure: (status, body) = (500, #"{"message":"error getting token source: connection timed out"}"#)
+        case Self.forbidden: (status, body) = (403, signedOut)
+        case Self.healthy: (status, body) = (200, healthyBody)
+        case Self.tokenSourceSignedOut: (status, body) = (500, "error getting token source: user is not logged in")
+        case Self.unrelatedDetail: (status, body) = (500, #"{"details":["not logged into Antigravity"]}"#)
+        case Self.httpOnly where scheme == "https",
+             Self.httpOnlySignedOut where scheme == "https":
+            client?.urlProtocol(self, didFailWithError: URLError(.secureConnectionFailed))
+            return
+        case Self.httpOnly: (status, body) = (200, healthyBody)
+        case Self.httpOnlySignedOut: (status, body) = (500, signedOut)
+        case Self.httpsOnly where scheme == "http": (status, body) = (400, "Client sent an HTTP request to an HTTPS server.")
+        case Self.httpsOnly: (status, body) = (200, healthyBody)
+        case Self.timesOut:
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            return
+        default: (status, body) = (404, "{}")
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 /// The bridge to Antigravity's own language server — the only route that
 /// actually returns the weekly figure, because it is the route Antigravity
 /// itself uses.
@@ -792,13 +1065,12 @@ final class AntigravityBridgeTests: XCTestCase {
     /// flags, and stdout not inherited — the server logs there, and the app's
     /// stdout is not somewhere it should write.
     func testStartingOneBuildsTheServerAndDoesNotInheritStdout() throws {
-        let owned = AntigravityBridge.Owned()
+        var built: Process?
+        let owned = AntigravityBridge.Owned(start: { built = $0; return true })
         defer { owned.stop() }
 
-        var built: Process?
         let endpoint = try XCTUnwrap(owned.endpointOrStart(
-            binary: URL(fileURLWithPath: "/Applications/Antigravity.app/Contents/Resources/bin/language_server"),
-            start: { built = $0; return true }))
+            binary: URL(fileURLWithPath: "/Applications/Antigravity.app/Contents/Resources/bin/language_server")))
 
         let process = try XCTUnwrap(built)
         XCTAssertTrue(process.arguments?.contains("--standalone") == true)
@@ -813,35 +1085,35 @@ final class AntigravityBridgeTests: XCTestCase {
     /// A second poll must not start a second server. Two would bind their own
     /// ports and one would be dialled for nothing.
     func testStartingTwiceKeepsTheFirstServer() throws {
-        let owned = AntigravityBridge.Owned()
+        var starts = 0
+        let owned = AntigravityBridge.Owned(start: { _ in starts += 1; return true })
         defer { owned.stop() }
 
-        var starts = 0
         let binary = URL(fileURLWithPath: "/tmp/language_server")
-        let first = try XCTUnwrap(owned.endpointOrStart(binary: binary, start: { _ in starts += 1; return true }))
-        let second = try XCTUnwrap(owned.endpointOrStart(binary: binary, start: { _ in starts += 1; return true }))
+        let first = try XCTUnwrap(owned.endpointOrStart(binary: binary))
+        let second = try XCTUnwrap(owned.endpointOrStart(binary: binary))
         XCTAssertEqual(starts, 1, "started a second server")
         XCTAssertEqual(first.csrfToken, second.csrfToken)
     }
 
     /// A server that will not start leaves nothing behind to be dialled later.
     func testAServerThatFailsToStartIsNotRemembered() {
-        let owned = AntigravityBridge.Owned()
-        XCTAssertNil(owned.endpointOrStart(binary: URL(fileURLWithPath: "/tmp/x"), start: { _ in false }))
+        let owned = AntigravityBridge.Owned(start: { _ in false })
+        XCTAssertNil(owned.endpointOrStart(binary: URL(fileURLWithPath: "/tmp/x")))
         XCTAssertNil(owned.current)
     }
 
     /// Ports are filled in once, and only once there are some — an empty set
     /// means "not bound yet", not "bound on no ports".
     func testPortsAreRecordedOnlyOnceTheServerHasBound() throws {
-        let owned = AntigravityBridge.Owned()
+        let owned = AntigravityBridge.Owned(start: { _ in true })
         defer { owned.stop() }
-        _ = owned.endpointOrStart(binary: URL(fileURLWithPath: "/tmp/x"), start: { _ in true })
+        let child = try XCTUnwrap(owned.endpointOrStart(binary: URL(fileURLWithPath: "/tmp/x")))
 
-        owned.resolvePorts([])
+        XCTAssertNil(owned.resolvePorts([], for: child))
         XCTAssertTrue(try XCTUnwrap(owned.current).ports.isEmpty)
 
-        owned.resolvePorts([57312])
+        XCTAssertNotNil(owned.resolvePorts([57312], for: child))
         XCTAssertEqual(owned.current?.ports, [57312])
     }
 
